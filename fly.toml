@@ -1,0 +1,45 @@
+# fly.toml app configuration file generated for nrl-tipping-club on 2026-05-24T22:22:32+10:00
+#
+# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
+#
+
+app = 'nrl-tipping-club'
+primary_region = 'syd'
+
+[build]
+
+[env]
+  TZ = 'Australia/Sydney'
+
+[processes]
+  # The scheduler runs in a restart loop so a crash doesn't silently stop the
+  # weekly ingest (previously it was an unsupervised backgrounded child).
+  app = "bash -c '(while true; do python -m nrltip schedule; echo \"[supervisor] scheduler exited — restarting in 5s\"; sleep 5; done) & exec gunicorn --bind 0.0.0.0:5000 --workers 2 --timeout 180 app:app'"
+
+[[mounts]]
+  source = 'data'
+  destination = '/app/data'
+
+[http_service]
+  internal_port = 5000
+  force_https = true
+  auto_stop_machines = 'off'
+  # Never auto-start a second machine: the SQLite DB lives on a machine-local
+  # volume, so an extra machine would serve an empty database and run a
+  # duplicate scheduler.
+  auto_start_machines = false
+  min_machines_running = 1
+  processes = ['app']
+
+  [[http_service.checks]]
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '1m0s'
+    method = 'GET'
+    path = '/'
+
+[[vm]]
+  size = 'shared-cpu-1x'
+  memory = '512mb'
+  cpus = 1
+  memory_mb = 512

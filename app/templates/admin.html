@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Admin · NRL Tipping Club{% endblock %}
+
+{% block content %}
+<div class="admin">
+  <header class="site-header">
+    <span class="kicker">Admin</span>
+    <h1>Scrape control</h1>
+    <div class="meta">Recent runs, manual triggers, per-match scrape.</div>
+  </header>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="admin__flash">
+        {% for category, msg in messages %}
+          <div class="admin__flash-item admin__flash-item--{{ category }}">{{ msg }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  {% if freshness and freshness.stale %}
+    <div class="admin__flash">
+      <div class="admin__flash-item admin__flash-item--warn">
+        ⚠ The weekly scheduled ingest hasn't succeeded
+        {% if freshness.last_scheduled_ok %}since {{ freshness.last_scheduled_ok }} UTC{% else %}yet{% endif %}
+        — the scheduler process may be down. Check the logs, or run “Fetch results” manually.
+      </div>
+    </div>
+  {% endif %}
+
+  <section class="admin__section">
+    <h2 class="admin__section-title">Manual triggers</h2>
+    <div class="trigger-grid">
+      {% for kind, spec in triggers.items() %}
+        <form class="trigger-card" method="post" action="{{ url_for('admin.run_kind', kind=kind) }}">
+          <div class="trigger-card__label">{{ spec.label }}</div>
+          {% if 'season' in spec.params %}
+            <input class="trigger-card__input" type="number" name="season" placeholder="season (default: current)">
+          {% endif %}
+          {% if 'round_num' in spec.params %}
+            <input class="trigger-card__input" type="number" name="round_num" placeholder="round (default: upcoming)">
+          {% endif %}
+          {% if 'min_season' in spec.params %}
+            <input class="trigger-card__input" type="number" name="min_season" placeholder="min season (default: 2021)">
+          {% endif %}
+          <button class="trigger-card__btn {% if kind in in_flight %}trigger-card__btn--running{% endif %}"
+                  type="submit"
+                  {% if kind in in_flight %}disabled{% endif %}>
+            {% if kind in in_flight %}Running…{% else %}Run{% endif %}
+          </button>
+        </form>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="admin__section">
+    <h2 class="admin__section-title">Per-match scrape</h2>
+    {% if matches %}
+      <div class="match-trigger-list">
+        {% for m in matches %}
+          <form class="match-trigger" method="post" action="{{ url_for('admin.run_match', match_id=m.id) }}">
+            <div class="match-trigger__meta">
+              <span class="match-trigger__round">R{{ m.round }}</span>
+              <span class="match-trigger__teams">{{ m.home_name }} vs {{ m.away_name }}</span>
+              <span class="match-trigger__kickoff">{{ m.kickoff_utc }}</span>
+            </div>
+            <div class="match-trigger__state">
+              {% if m.completed %}
+                <span class="status-pill status-pill--ok">{{ m.home_score }}–{{ m.away_score }}</span>
+              {% else %}
+                <span class="status-pill status-pill--running">awaiting score</span>
+              {% endif %}
+            </div>
+            <button class="match-trigger__btn" type="submit"
+                    {% if not m.match_centre_url %}disabled title="No match_centre_url on file"{% endif %}>
+              Scrape
+            </button>
+          </form>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="admin__empty">No matches eligible for per-match scrape right now.</p>
+    {% endif %}
+  </section>
+
+  <section class="admin__section">
+    <h2 class="admin__section-title">Recent runs</h2>
+    {% if runs %}
+      <div class="runs-table">
+        <div class="runs-table__head">
+          <div>Started</div>
+          <div>Kind</div>
+          <div>Trigger</div>
+          <div>Status</div>
+          <div>Duration</div>
+          <div>Summary / Error</div>
+        </div>
+        {% for r in runs %}
+          <div class="runs-table__row runs-table__row--{{ r.status }}">
+            <div class="runs-table__cell"><time>{{ r.started_at }}</time></div>
+            <div class="runs-table__cell">{{ r.kind }}</div>
+            <div class="runs-table__cell">{{ r.trigger }}</div>
+            <div class="runs-table__cell">
+              <span class="status-pill status-pill--{{ r.status }}">{{ r.status }}</span>
+            </div>
+            <div class="runs-table__cell">
+              {% if r.duration_s is not none %}{{ '%.1f'|format(r.duration_s) }}s{% else %}—{% endif %}
+            </div>
+            <div class="runs-table__cell runs-table__cell--detail">
+              {% if r.error_text %}
+                <pre class="runs-table__error">{{ r.error_text }}</pre>
+              {% elif r.summary %}
+                <code class="runs-table__summary">{{ r.summary|tojson }}</code>
+              {% else %}
+                —
+              {% endif %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="admin__empty">No scrape runs recorded yet.</p>
+    {% endif %}
+  </section>
+</div>
+
+{% if auto_refresh %}
+  <script>setTimeout(() => window.location.reload(), 5000);</script>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,24 @@
+services:
+  web:
+    build: .
+    container_name: nrl-tipping
+    ports:
+      - "5001:5000"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - .env
+    restart: unless-stopped
+
+  scheduler:
+    build: .
+    container_name: nrl-tipping-scheduler
+    command: ["python", "-m", "nrltip", "schedule"]
+    entrypoint: []
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - .env
+    depends_on:
+      - web
+    restart: unless-stopped
