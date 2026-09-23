@@ -17,10 +17,11 @@ from datetime import datetime, timezone
 
 from nrltip.db import connect, init_schema
 from nrltip.ingest import get_with_retry
+from nrltip.rounds import GRAND_FINAL_ROUND, round_from_title
 
 URL = "https://www.nrl.com/draw/"
 COMPETITION_ID = 111  # NRL Telstra Premiership
-MAX_ROUND = 30  # 27 regular + finals; safe upper bound
+MAX_ROUND = GRAND_FINAL_ROUND  # 27 regular rounds + 4 finals weeks
 USER_AGENT = "Mozilla/5.0 (compatible; nrl-tipping/0.1)"
 
 # nrl.com gives only team nicknames; map to our canonical team names.
@@ -83,11 +84,6 @@ def _fetch_round(season: int, round_num: int) -> list[dict]:
     return []
 
 
-def _parse_round_title(title: str) -> int | None:
-    m = re.match(r"Round\s+(\d+)", title or "")
-    return int(m.group(1)) if m else None
-
-
 def fetch(season: int, max_round: int = MAX_ROUND, db_path=None) -> dict:
     conn = connect(db_path)
     try:
@@ -114,7 +110,7 @@ def _fetch_inner(conn, season: int, max_round: int) -> dict:
             print(f"  round {round_num}: empty — stopping", file=sys.stderr)
             break
 
-        actual_round = _parse_round_title(fixtures[0].get("roundTitle", ""))
+        actual_round = round_from_title(fixtures[0].get("roundTitle"))
         if actual_round != round_num:
             # nrl.com may redirect to the current round when the requested one
             # doesn't exist yet. Stop iterating to avoid duplicating the same round.
@@ -125,6 +121,12 @@ def _fetch_inner(conn, season: int, max_round: int) -> dict:
         print(f"  round {round_num}: {len(fixtures)} fixtures", file=sys.stderr)
 
         for f in fixtures:
+            if not (f["homeTeam"].get("nickName") and f["awayTeam"].get("nickName")):
+                # Finals placeholder (e.g. Grand Final before the prelims are
+                # played) — inserted on a later fetch once the teams are known.
+                print(f"  round {round_num}: teams TBD — skipping for now", file=sys.stderr)
+                skipped += 1
+                continue
             home_id = resolve(f["homeTeam"].get("nickName", ""))
             away_id = resolve(f["awayTeam"].get("nickName", ""))
             if home_id is None or away_id is None:

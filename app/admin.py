@@ -42,6 +42,11 @@ def _call_fetch_player_ratings():
     return fetch()
 
 
+def _call_fetch_player_stats(season: int | None):
+    from nrltip.ingest.fetch_player_stats import fetch
+    return fetch(season=season)
+
+
 def _call_backfill_odds(min_season: int | None):
     from nrltip.ingest.backfill_odds import backfill
     return backfill(min_season=min_season or 2021)
@@ -66,6 +71,9 @@ TRIGGERS = {
     "fetch_player_ratings": {"label": "Refresh player ratings",
                               "params": [],
                               "fn": _call_fetch_player_ratings},
+    "fetch_player_stats":   {"label": "Fetch player match stats",
+                              "params": ["season"],
+                              "fn": _call_fetch_player_stats},
     "backfill_odds":        {"label": "Backfill bookie odds",
                               "params": ["min_season"],
                               "fn": _call_backfill_odds},

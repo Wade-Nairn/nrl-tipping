@@ -1,24 +1,28 @@
+# Local stack: web + weekly-ingest scheduler, sharing ./data/nrl.db.
+# `docker compose up --build` rebuilds from current code; open http://localhost:5001
+# Secrets (SECRET_KEY, ADMIN_PASSWORD, ODDS_API_KEY) come from .env.
+
+x-common: &common
+  build: .
+  image: nrl-tipping
+  env_file: .env
+  environment:
+    TZ: Australia/Sydney
+  volumes:
+    - ./data:/app/data
+  restart: unless-stopped
+
 services:
   web:
-    build: .
+    <<: *common
     container_name: nrl-tipping
     ports:
       - "5001:5000"
-    volumes:
-      - ./data:/app/data
-    env_file:
-      - .env
-    restart: unless-stopped
 
   scheduler:
-    build: .
+    <<: *common
     container_name: nrl-tipping-scheduler
+    entrypoint: []  # skip the first-boot seed; web's entrypoint handles it
     command: ["python", "-m", "nrltip", "schedule"]
-    entrypoint: []
-    volumes:
-      - ./data:/app/data
-    env_file:
-      - .env
     depends_on:
       - web
-    restart: unless-stopped

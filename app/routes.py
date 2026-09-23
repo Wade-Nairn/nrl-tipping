@@ -6,16 +6,34 @@ from contextlib import closing
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from flask import Blueprint, render_template, request
+import json
+
+from flask import Blueprint, abort, render_template, request
 
 SYDNEY_TZ = ZoneInfo("Australia/Sydney")
 
 from nrltip.db import connect
 from nrltip.models import Match, Team
 from nrltip.predictors import REGISTRY
+from nrltip.rounds import FINALS, GRAND_FINAL_ROUND
 from nrltip import recommender
 
 bp = Blueprint("main", __name__)
+
+# Final Tip confidence tiers (thresholds on the stored/calibrated probability).
+TIER_BANKER = 0.70
+TIER_LEAN = 0.60
+
+
+def _tier(prob: float | None) -> str | None:
+    if prob is None:
+        return None
+    if prob >= TIER_BANKER:
+        return "banker"
+    if prob >= TIER_LEAN:
+        return "lean"
+    return "coinflip"
+
 
 PREDICTOR_NAMES = list(REGISTRY.keys())
 COLUMN_NAMES = PREDICTOR_NAMES + ["recommendation"]
@@ -28,7 +46,8 @@ DISPLAY_NAMES: dict[str, str] = {
     "pythag":         "Scoring",
     "pythag_adj":     "Hot Scoring",
     "elo":            "Power Rating",
-    "elo_news":       "Team News",
+    "elo_news":       "Player Ratings",
+    "player_form":    "Player Form",
     "logreg":         "Stat Blend",
     "odds":           "Bookies",
     "recommendation": "Final Tip",
@@ -163,6 +182,7 @@ def _build_rows(matches: list[Match], picks, evaluate: bool, model: dict | None 
         else:
             rec = {"team": "—", "prob": None, "correct": None, "picked_id": None}
             rec_team_id = None
+        rec["tier"] = _tier(rec.get("prob"))
         cells.append(rec)
 
         # Consensus: how many of the base predictors picked the same team as recommendation?
@@ -189,6 +209,20 @@ def _accuracy(rows: list[dict]) -> list[dict]:
                 totals[i]["scored"] += 1
                 if p["correct"]:
                     totals[i]["correct"] += 1
+    return totals
+
+
+def _tier_totals(results: list[dict]) -> dict[str, dict]:
+    """Final Tip record per confidence tier across the viewed season's
+    completed rounds. Only scored picks (non-draws with a stored tip) count."""
+    totals = {t: {"correct": 0, "scored": 0} for t in ("banker", "lean", "coinflip")}
+    for r in results:
+        for row in r["matches"]:
+            mp = row["main_pick"]
+            if mp.get("tier") and mp.get("correct") is not None:
+                totals[mp["tier"]]["scored"] += 1
+                if mp["correct"]:
+                    totals[mp["tier"]]["correct"] += 1
     return totals
 
 
@@ -239,9 +273,19 @@ def dashboard():
 
         model = recommender.load_model(conn)
 
+        # The Grand Final is played and nothing is pending — show the sign-off
+        # message instead of re-showing the last round (it's already in History).
+        # Keyed on the GF so the gap between prelims and the GF being drawn
+        # (its teams are TBD until then) doesn't look like the season ended.
+        season_over = bool(view_season == current_season and view_season and conn.execute(
+            """SELECT 1 FROM matches WHERE season=? AND round=? AND completed=1
+               AND NOT EXISTS (SELECT 1 FROM matches WHERE season=? AND completed=0)""",
+            (view_season, GRAND_FINAL_ROUND, view_season),
+        ).fetchone())
+
         upcoming_rows = []
         upcoming_round = None
-        if pick and pick[0] == view_season:
+        if pick and pick[0] == view_season and not season_over:
             season, upcoming_round = pick
             upcoming = _load_round(conn, season, upcoming_round)
             upcoming_picks = _round_predictions(conn, upcoming, use_cache=False)
@@ -263,16 +307,19 @@ def dashboard():
             rows = _build_rows(matches, picks, evaluate=True, model=model)
             acc = _accuracy(rows)
             per_round_accuracy.append(acc)
-            results.append({"round": rn, "matches": rows, "accuracy": acc})
+            results.append({"round": rn, "matches": rows, "accuracy": acc,
+                            "is_finals": rn in FINALS})
 
         season_totals = _sum_accuracy(per_round_accuracy)
         stats_updated = _stats_updated(conn)
+        summary_ids = {r[0] for r in conn.execute("SELECT match_id FROM match_summaries")}
 
     return render_template(
         "dashboard.html",
         empty=(view_season is None),
         season=view_season,
         round=upcoming_round,
+        season_over=season_over,
         predictor_names=COLUMN_NAMES,
         display_names=DISPLAY_NAMES,
         matches=upcoming_rows,
@@ -281,4 +328,38 @@ def dashboard():
         seasons=seasons,
         model=model,
         stats_updated=stats_updated,
+        tier_totals=_tier_totals(results),
+        summary_ids=summary_ids,
+    )
+
+
+@bp.route("/match/<int:match_id>")
+def match_summary(match_id: int):
+    """Post-game summary page, rendered from the stored facts (nrltip.summaries)."""
+    from app import charts
+    with closing(connect()) as conn:
+        row = conn.execute(
+            "SELECT facts_json, text_json, generated_at FROM match_summaries WHERE match_id = ?",
+            (match_id,)).fetchone()
+    if row is None:
+        abort(404)
+    facts = json.loads(row["facts_json"])
+    kickoff = datetime.fromisoformat(facts["match"]["kickoff_utc"].replace("Z", "+00:00"))
+    if kickoff.tzinfo is None:
+        kickoff = kickoff.replace(tzinfo=timezone.utc)
+    return render_template(
+        "match_summary.html",
+        f=facts, m=facts["match"], paragraphs=json.loads(row["text_json"]),
+        kickoff_local=kickoff.astimezone(SYDNEY_TZ),
+        progression=charts.score_progression(facts),
+        splits=charts.stat_splits(facts),
+        performers=charts.performer_bars(facts),
+        momentum=charts.momentum(facts),
+        periods=charts.periods(facts),
+        discipline=charts.mirrored(facts.get("discipline", [])),
+        battles=charts.battles(facts),
+        tip_strip=charts.tip_strip(facts, DISPLAY_NAMES),
+        h2h=charts.head_to_head(facts),
+        display_names=DISPLAY_NAMES,
+        generated_at=row["generated_at"],
     )

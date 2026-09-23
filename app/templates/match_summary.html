@@ -1,0 +1,384 @@
+{% extends "base.html" %}
+{% set home, away = m.home, m.away %}
+{% block title %}{{ home.nickname }} {{ home.score }}–{{ away.score }} {{ away.nickname }} · {{ m.round_name }} {{ m.season }} · NRL Tipping Club{% endblock %}
+
+{% macro team_key(side, label) -%}
+  <span class="ms-key"><span class="ms-key__swatch ms-key__swatch--{{ side }}"></span>{{ label }}</span>
+{%- endmacro %}
+
+{% block content %}
+<article class="ms">
+  <a class="ms-back" href="/?season={{ m.season }}">← Back to {{ m.season }} tips</a>
+
+  <header class="site-header ms-header">
+    <span class="kicker">{{ m.round_name }} {{ m.season }} · Match summary</span>
+    <h1 class="ms-score">
+      <span class="{{ 'ms-score--win' if m.winner == 'home' else '' }}">{{ home.nickname }} {{ home.score }}</span>
+      <span class="ms-score__dash">–</span>
+      <span class="{{ 'ms-score--win' if m.winner == 'away' else '' }}">{{ away.score }} {{ away.nickname }}</span>
+    </h1>
+    <div class="meta">
+      {{ kickoff_local.strftime("%a %-d %b %Y · %-I:%M %p").replace("AM", "am").replace("PM", "pm") }}
+      {% if m.venue %} · {{ m.venue }}{% endif %}
+      {% if m.attendance %} · Crowd {{ "{:,}".format(m.attendance) }}{% endif %}
+      {% if home.half_time is not none %} · Half-time {{ home.half_time }}–{{ away.half_time }}{% endif %}
+    </div>
+  </header>
+
+  <nav class="ms-nav" aria-label="On this page">
+    <a href="#report">Report</a><a href="#flow">Game flow</a><a href="#stats">Team stats</a>
+    <a href="#battles">Positional battles</a><a href="#players">Players</a>
+    <a href="#h2h">Head-to-head</a><a href="#tips">Our tips</a>
+  </nav>
+
+  <section class="ms-card" id="report">
+    <h2>Match report</h2>
+    {% for p in paragraphs %}<p class="ms-para">{{ p }}</p>{% endfor %}
+    <p class="ms-form">
+      Form before this game (most recent first):
+      <strong>{{ home.nickname }}</strong> {{ home.form_before[:5] | join(" ") or "—" }} ·
+      <strong>{{ away.nickname }}</strong> {{ away.form_before[:5] | join(" ") or "—" }}
+    </p>
+  </section>
+
+  {# ───── score progression ───── #}
+  {% set pr = progression %}
+  <section class="ms-card" id="flow">
+    <h2>How the score unfolded</h2>
+    <div class="ms-legend">{{ team_key("home", home.nickname) }}{{ team_key("away", away.nickname) }}<span class="ms-legend__note">Dots mark tries</span></div>
+    <div class="ms-chart" id="progression">
+      <svg viewBox="0 0 {{ pr.w }} {{ pr.h }}" role="img"
+           aria-label="Running score by minute: {{ home.nickname }} {{ home.score }}, {{ away.nickname }} {{ away.score }}">
+        {% for t in pr.ticks_y %}
+          <line class="ms-grid" x1="{{ pr.plot.x0 }}" x2="{{ pr.plot.x1 }}" y1="{{ t.y }}" y2="{{ t.y }}"/>
+          <text class="ms-axis" x="{{ pr.plot.x0 - 8 }}" y="{{ t.y + 4 }}" text-anchor="end">{{ t.label }}</text>
+        {% endfor %}
+        {% for t in pr.ticks_x %}
+          <text class="ms-axis" x="{{ t.x }}" y="{{ pr.plot.y1 + 18 }}" text-anchor="middle">{{ t.label }}</text>
+        {% endfor %}
+        <line class="ms-half" x1="{{ pr.half_x }}" x2="{{ pr.half_x }}" y1="{{ pr.plot.y0 }}" y2="{{ pr.plot.y1 }}"/>
+        <text class="ms-axis" x="{{ pr.half_x + 4 }}" y="{{ pr.plot.y0 + 10 }}">HT</text>
+        <line class="ms-baseline" x1="{{ pr.plot.x0 }}" x2="{{ pr.plot.x1 }}" y1="{{ pr.plot.y1 }}" y2="{{ pr.plot.y1 }}"/>
+        {% for side in ("away", "home") %}
+          {% set s = pr.series[side] %}
+          <path class="ms-line ms-line--{{ side }}" d="{{ s.path }}"/>
+          {% for d in s.dots %}<circle class="ms-dot ms-dot--{{ side }}" cx="{{ d.x }}" cy="{{ d.y }}" r="4.5"/>{% endfor %}
+          <line class="ms-leader" x1="{{ s.end_x }}" x2="{{ s.end_x + 10 }}" y1="{{ s.end_y }}" y2="{{ s.label_y }}"/>
+          <text class="ms-endlabel" x="{{ s.end_x + 14 }}" y="{{ s.label_y + 4 }}">{{ s.label }}</text>
+        {% endfor %}
+        <line class="ms-crosshair" id="progression-cross" x1="0" x2="0" y1="{{ pr.plot.y0 }}" y2="{{ pr.plot.y1 }}" visibility="hidden"/>
+        <rect class="ms-hit" id="progression-hit" x="{{ pr.plot.x0 }}" y="{{ pr.plot.y0 }}"
+              width="{{ pr.plot.x1 - pr.plot.x0 }}" height="{{ pr.plot.y1 - pr.plot.y0 }}" tabindex="0"
+              aria-label="Move across to read the score at each minute"
+              data-x0="{{ pr.plot.x0 }}" data-x1="{{ pr.plot.x1 }}" data-end="{{ pr.end_min }}"/>
+      </svg>
+      <script type="application/json" id="progression-data">{{ {"home": home.nickname, "away": away.nickname, "timeline": pr.timeline} | tojson }}</script>
+    </div>
+    <details class="ms-table">
+      <summary>Show scoring as a table</summary>
+      <table>
+        <thead><tr><th>Min</th><th>Team</th><th>Player</th><th>Event</th><th class="num">Score</th></tr></thead>
+        <tbody>
+          {% for e in f.scoring %}
+            <tr><td>{{ e.minute }}'</td><td>{{ m[e.team].nickname }}</td><td>{{ e.player }}</td>
+                <td>{{ e.kind | capitalize }}</td><td class="num">{{ e.home }}–{{ e.away }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </details>
+  </section>
+
+  {# ───── momentum strip ───── #}
+  {% set mo = momentum %}
+  <section class="ms-card">
+    <h2>Where the game swung</h2>
+    <p class="ms-sub">Every try, line break, error, penalty and six-again, by minute. Clusters of one colour show who had the ascendancy.</p>
+    <div class="ms-legend">{{ team_key("home", home.nickname) }}{{ team_key("away", away.nickname) }}<span class="ms-legend__note">Counts at right: {{ home.nickname }} · {{ away.nickname }}</span></div>
+    <div class="ms-chart">
+      <svg viewBox="0 0 {{ mo.w + 64 }} {{ mo.h }}" role="img" aria-label="Match events by minute for each team">
+        {% for r in mo.rows %}
+          {% if loop.index is even %}<rect class="ms-band" x="{{ mo.x0 }}" y="{{ r.top }}" width="{{ mo.x1 - mo.x0 }}" height="30"/>{% endif %}
+          <text class="ms-rowlabel" x="{{ mo.x0 - 10 }}" y="{{ r.y + 4 }}" text-anchor="end">{{ r.label }}</text>
+          <text class="ms-count" x="{{ mo.x1 + 14 }}" y="{{ r.y + 4 }}">{{ r.counts.home }} · {{ r.counts.away }}</text>
+        {% endfor %}
+        <line class="ms-half" x1="{{ mo.half_x }}" x2="{{ mo.half_x }}" y1="0" y2="{{ mo.axis_y }}"/>
+        <line class="ms-baseline" x1="{{ mo.x0 }}" x2="{{ mo.x1 }}" y1="{{ mo.axis_y }}" y2="{{ mo.axis_y }}"/>
+        {% for t in mo.ticks %}<text class="ms-axis" x="{{ t.x }}" y="{{ mo.axis_y + 16 }}" text-anchor="middle">{{ t.label }}</text>{% endfor %}
+        {% for r in mo.rows %}{% for k in r.marks %}
+          <circle class="ms-dot ms-dot--{{ k.team }} ms-mark" cx="{{ k.x }}" cy="{{ k.y }}" r="4.5" tabindex="0" data-tip="{{ k.tip }}"/>
+        {% endfor %}{% endfor %}
+      </svg>
+    </div>
+  </section>
+
+  {# ───── scoring by period ───── #}
+  {% set pe = periods %}
+  <section class="ms-card">
+    <h2>Scoring by 10-minute period</h2>
+    <div class="ms-legend">{{ team_key("home", home.nickname) }}{{ team_key("away", away.nickname) }}<span class="ms-legend__note">Points</span></div>
+    <div class="ms-chart">
+      <svg viewBox="0 0 {{ pe.w }} {{ pe.h }}" role="img" aria-label="Points scored by each team in each 10-minute period">
+        {% for t in pe.ticks %}
+          <line class="{{ 'ms-baseline' if t.label == 0 else 'ms-grid' }}" x1="{{ pe.x0 }}" x2="{{ pe.x1 }}" y1="{{ t.y }}" y2="{{ t.y }}"/>
+          <text class="ms-axis" x="{{ pe.x0 - 8 }}" y="{{ t.y + 4 }}" text-anchor="end">{{ t.label }}</text>
+        {% endfor %}
+        {% for c in pe.cols %}
+          {% if c.d %}
+            <path class="ms-col ms-col--{{ c.team }}" d="{{ c.d }}" tabindex="0" data-tip="{{ c.tip }}"/>
+            <text class="ms-collabel" x="{{ c.label_x }}" y="{{ c.y - 5 }}" text-anchor="middle">{{ c.value }}</text>
+          {% endif %}
+          {% if c.block_label %}<text class="ms-axis" x="{{ c.block_x }}" y="{{ pe.base_y + 18 }}" text-anchor="middle">{{ c.block_label }}</text>{% endif %}
+        {% endfor %}
+      </svg>
+    </div>
+  </section>
+
+  {# ───── team stats ───── #}
+  <section class="ms-card" id="stats">
+    <h2>Team stats</h2>
+    <div class="ms-legend">{{ team_key("home", home.nickname) }}{{ team_key("away", away.nickname) }}<span class="ms-legend__note">Bold = better on the day</span></div>
+    <div class="ms-splits">
+      {% for s in splits %}
+        {% set hv = ("{:,.0f}".format(s.home) if s.home == s.home|int else "{:,.1f}".format(s.home)) ~ s.unit %}
+        {% set av = ("{:,.0f}".format(s.away) if s.away == s.away|int else "{:,.1f}".format(s.away)) ~ s.unit %}
+        <div class="ms-split">
+          <span class="ms-split__val {{ 'is-edge' if s.edge == 'home' }}">{{ hv }}</span>
+          <span class="ms-split__label">{{ s.label }}</span>
+          <span class="ms-split__val ms-split__val--away {{ 'is-edge' if s.edge == 'away' }}">{{ av }}</span>
+          <div class="ms-split__bar">
+            <span class="ms-split__seg ms-split__seg--home" style="width: {{ s.home_pct }}%" tabindex="0"
+                  data-tip="{{ hv }}|{{ home.nickname }} · {{ s.label }}"></span>
+            <span class="ms-split__seg ms-split__seg--away" style="width: {{ s.away_pct }}%" tabindex="0"
+                  data-tip="{{ av }}|{{ away.nickname }} · {{ s.label }}"></span>
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  {# ───── discipline ───── #}
+  {% if discipline.rows %}
+  <section class="ms-card">
+    <h2>Discipline</h2>
+    <p class="ms-sub">Penalties conceded by type, and six-agains given away at the ruck.</p>
+    <div class="ms-legend">{{ team_key("home", home.nickname) }}{{ team_key("away", away.nickname) }}</div>
+    <div class="ms-mirror">
+      {% for r in discipline.rows %}
+        <div class="ms-mirror__row">
+          <div class="ms-mirror__side ms-mirror__side--home">
+            <span class="ms-mirror__val">{{ r.home }}</span>
+            <span class="ms-mirror__bar ms-mirror__bar--home" style="width: {{ r.home_pct }}%" tabindex="0" data-tip="{{ r.home }}|{{ home.nickname }} · {{ r.label }}"></span>
+          </div>
+          <span class="ms-mirror__label">{{ r.label }}</span>
+          <div class="ms-mirror__side">
+            <span class="ms-mirror__bar ms-mirror__bar--away" style="width: {{ r.away_pct }}%" tabindex="0" data-tip="{{ r.away }}|{{ away.nickname }} · {{ r.label }}"></span>
+            <span class="ms-mirror__val">{{ r.away }}</span>
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {# ───── positional battles ───── #}
+  {% if battles %}
+  <section class="ms-card" id="battles">
+    <h2>Positional battles</h2>
+    <p class="ms-sub">Each position group's combined numbers. The side with more fantasy points takes the battle.</p>
+    <div class="ms-battles">
+      {% for b in battles %}
+        <div class="ms-battle">
+          <div class="ms-battle__head">
+            <span class="ms-battle__title">{{ b.title }}</span>
+            {% if b.edge %}<span class="ms-battle__edge"><span class="ms-key__swatch ms-key__swatch--{{ b.edge }}"></span>{{ m[b.edge].nickname }} {{ b.home_fantasy if b.edge == 'home' else b.away_fantasy }}–{{ b.away_fantasy if b.edge == 'home' else b.home_fantasy }}</span>{% endif %}
+          </div>
+          <div class="ms-battle__names">
+            <span><span class="ms-key__swatch ms-key__swatch--home"></span>{{ b.home_players | join(", ") }}</span>
+            <span class="ms-battle__names--away">{{ b.away_players | join(", ") }}<span class="ms-key__swatch ms-key__swatch--away"></span></span>
+          </div>
+          {% for s in b.rows %}
+            <div class="ms-split ms-split--compact">
+              <span class="ms-split__val {{ 'is-edge' if s.edge == 'home' }}">{{ "{:,}".format(s.home) }}</span>
+              <span class="ms-split__label">{{ s.label }}</span>
+              <span class="ms-split__val ms-split__val--away {{ 'is-edge' if s.edge == 'away' }}">{{ "{:,}".format(s.away) }}</span>
+              <div class="ms-split__bar">
+                <span class="ms-split__seg ms-split__seg--home" style="width: {{ s.home_pct }}%" tabindex="0" data-tip="{{ "{:,}".format(s.home) }}|{{ home.nickname }} {{ b.title | lower }} · {{ s.label }}"></span>
+                <span class="ms-split__seg ms-split__seg--away" style="width: {{ s.away_pct }}%" tabindex="0" data-tip="{{ "{:,}".format(s.away) }}|{{ away.nickname }} {{ b.title | lower }} · {{ s.label }}"></span>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {# ───── best performers ───── #}
+  <section class="ms-card" id="players">
+    <h2>Best performers</h2>
+    <div class="ms-legend">{{ team_key("home", home.nickname) }}{{ team_key("away", away.nickname) }}<span class="ms-legend__note">Fantasy points</span></div>
+    <div class="ms-bars">
+      {% for r in performers.rows %}
+        <div class="ms-bar">
+          <span class="ms-bar__name">{{ r.name }}</span>
+          <div class="ms-bar__track">
+            <span class="ms-bar__fill ms-bar__fill--{{ r.team }}" style="width: {{ r.pct }}%" tabindex="0"
+                  data-tip="{{ r.fantasy }} pts|{{ r.name }} ({{ m[r.team].nickname }}) · {{ r.run_metres }} run m · {{ r.tackle_breaks }} tackle breaks · {{ r.tackles }} tackles · {{ r.tries }} tries"></span>
+            <span class="ms-bar__val">{{ r.fantasy }}</span>
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+    <details class="ms-table">
+      <summary>Show performers as a table</summary>
+      <table>
+        <thead><tr><th>Player</th><th>Team</th><th class="num">Fantasy</th><th class="num">Run m</th>
+          <th class="num">Tackle breaks</th><th class="num">Line breaks</th><th class="num">Tries</th>
+          <th class="num">Try assists</th><th class="num">Tackles</th></tr></thead>
+        <tbody>
+          {% for r in performers.rows %}
+            <tr><td>{{ r.name }}</td><td>{{ m[r.team].nickname }}</td><td class="num">{{ r.fantasy }}</td>
+              <td class="num">{{ r.run_metres }}</td><td class="num">{{ r.tackle_breaks }}</td>
+              <td class="num">{{ r.line_breaks }}</td><td class="num">{{ r.tries }}</td>
+              <td class="num">{{ r.try_assists }}</td><td class="num">{{ r.tackles }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </details>
+  </section>
+
+  {# ───── head-to-head ───── #}
+  {% if h2h.rows %}
+  <section class="ms-card" id="h2h">
+    <h2>Head-to-head</h2>
+    <p class="ms-h2h-summary">
+      Last {{ h2h.rows | length }} meetings before this one:
+      <strong>{{ home.nickname }} {{ h2h.wins.home }}</strong> ·
+      <strong>{{ away.nickname }} {{ h2h.wins.away }}</strong>{% if h2h.draws %} · {{ h2h.draws }} drawn{% endif %}
+    </p>
+    <div class="ms-h2h">
+      <div class="ms-h2h__axis"><span>{{ away.nickname }} won by</span><span>{{ home.nickname }} won by</span></div>
+      {% for g in h2h.rows %}
+        <div class="ms-h2h__row">
+          <span class="ms-h2h__when">{{ g.season }} {{ g.round_short }}<span class="ms-h2h__where">{{ m[g.venue_side].nickname }} home</span></span>
+          <div class="ms-h2h__track">
+            <span class="ms-h2h__mid"></span>
+            {% if g.winner %}
+              <span class="ms-h2h__bar ms-h2h__bar--{{ g.winner }}" style="width: {{ g.pct }}%" tabindex="0"
+                    data-tip="{{ g.home }}–{{ g.away }}|{{ g.season }} {{ g.round_short }} · {{ m[g.winner].nickname }} by {{ g.margin | abs }}"></span>
+            {% endif %}
+          </div>
+          <span class="ms-h2h__score">
+            {%- if g.winner == 'away' %}{{ away.nickname }} {{ g.away }}–{{ g.home }}{% elif g.winner %}{{ home.nickname }} {{ g.home }}–{{ g.away }}{% else %}Drew {{ g.home }}–{{ g.away }}{% endif -%}
+            <span class="ms-h2h__margin">{% if g.winner %}by {{ g.margin | abs }}{% else %}Draw{% endif %}</span></span>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {# ───── our tips ───── #}
+  {% set final = f.tips.final %}
+  {% set ts = tip_strip %}
+  <section class="ms-card" id="tips">
+    <h2>How we tipped it</h2>
+    {% if final %}
+      <div class="ms-tiles">
+        <div class="ms-tile">
+          <span class="ms-tile__label">Final Tip</span>
+          <span class="ms-tile__value">{{ m[final.pick].nickname }} {{ "%.0f"|format(final.prob * 100) }}%</span>
+          <span class="ms-tile__meta">
+            <span class="tier-badge tier-badge--{{ final.tier }}">{%- if final.tier == 'banker' %}★ Banker{% elif final.tier == 'lean' %}Lean{% else %}Coin flip{% endif -%}</span>
+            <span class="pick__check {{ 'pick__check--correct' if final.correct else 'pick__check--wrong' }}">{{ '✓ Right' if final.correct else '✗ Wrong' }}</span>
+          </span>
+        </div>
+        <div class="ms-tile">
+          <span class="ms-tile__label">Result</span>
+          <span class="ms-tile__value">{% if m.winner %}{{ m[m.winner].nickname }} by {{ (home.score - away.score) | abs }}{% else %}Draw{% endif %}</span>
+          <span class="ms-tile__meta">{{ home.score }}–{{ away.score }}{% if f.tips.upset %} · an upset by the odds{% endif %}</span>
+        </div>
+      </div>
+    {% endif %}
+    {% if ts.rows %}
+      <p class="ms-sub">The chance each model gave the {{ m[m.winner].nickname }}. Right of 50% means it tipped the winner. Season record to date at right.</p>
+      <div class="ms-chart">
+        <svg viewBox="0 0 {{ ts.w }} {{ ts.h }}" role="img" aria-label="Chance each model gave the winning team">
+          <rect class="ms-zone" x="{{ ts.x50 }}" y="{{ ts.rows[0].y - 13 }}" width="{{ ts.x1 - ts.x50 }}" height="{{ ts.axis_y - ts.rows[0].y + 9 }}"/>
+          <text class="ms-axis" x="{{ ts.x50 + 6 }}" y="12">Tipped the winner →</text>
+          <text class="ms-axis" x="{{ ts.x50 - 6 }}" y="12" text-anchor="end">← Tipped the loser</text>
+          <text class="ms-axis ms-axis--head" x="{{ ts.record_x }}" y="12">Season</text>
+          {% for r in ts.rows %}
+            <line class="ms-grid" x1="{{ ts.x0 }}" x2="{{ ts.x1 }}" y1="{{ r.y }}" y2="{{ r.y }}"/>
+            <text class="ms-rowlabel {{ 'ms-rowlabel--strong' if r.final }}" x="{{ ts.x0 - 10 }}" y="{{ r.y + 4 }}" text-anchor="end">{{ r.label }}</text>
+            <circle class="ms-tipdot {{ 'ms-tipdot--final' if r.final }}" cx="{{ r.x }}" cy="{{ r.y }}" r="{{ 6 if r.final else 4.5 }}" tabindex="0" data-tip="{{ r.tip }}"/>
+            <text class="ms-count {{ 'ms-rowlabel--strong' if r.final }}" x="{{ ts.record_x }}" y="{{ r.y + 4 }}">{{ r.record }}</text>
+          {% endfor %}
+          <line class="ms-mid" x1="{{ ts.x50 }}" x2="{{ ts.x50 }}" y1="{{ ts.rows[0].y - 13 }}" y2="{{ ts.axis_y }}"/>
+          <line class="ms-baseline" x1="{{ ts.x0 }}" x2="{{ ts.x1 }}" y1="{{ ts.axis_y }}" y2="{{ ts.axis_y }}"/>
+          {% for t in ts.ticks %}<text class="ms-axis" x="{{ t.x }}" y="{{ ts.axis_y + 16 }}" text-anchor="middle">{{ t.label }}</text>{% endfor %}
+        </svg>
+      </div>
+    {% endif %}
+  </section>
+
+  <p class="ms-foot">Generated automatically from nrl.com match data and our own models · {{ generated_at }} UTC</p>
+  <div class="ms-tip" id="ms-tip" role="tooltip" hidden><strong class="ms-tip__value"></strong><span class="ms-tip__label"></span></div>
+</article>
+
+<script>
+(function () {
+  const tip = document.getElementById("ms-tip");
+  const tv = tip.querySelector(".ms-tip__value"), tl = tip.querySelector(".ms-tip__label");
+  function show(value, label, x, y) {
+    tv.textContent = value; tl.textContent = label;       // textContent: labels are data
+    tip.hidden = false;
+    const r = tip.getBoundingClientRect();
+    tip.style.left = Math.min(window.innerWidth - r.width - 8, x + 14) + "px";
+    tip.style.top = Math.max(8, y - r.height - 10) + "px";
+  }
+  function hide() { tip.hidden = true; }
+
+  // Bars and split segments: the mark is the hit target.
+  document.querySelectorAll("[data-tip]").forEach(function (el) {
+    const [value, label] = el.dataset.tip.split("|");
+    el.addEventListener("pointermove", e => show(value, label, e.clientX, e.clientY));
+    el.addEventListener("pointerleave", hide);
+    el.addEventListener("focus", function () {
+      const r = el.getBoundingClientRect(); show(value, label, r.left + r.width / 2, r.top);
+    });
+    el.addEventListener("blur", hide);
+  });
+
+  // Score progression: crosshair snaps to the nearest minute.
+  const hit = document.getElementById("progression-hit");
+  const cross = document.getElementById("progression-cross");
+  const data = JSON.parse(document.getElementById("progression-data").textContent);
+  const x0 = +hit.dataset.x0, x1 = +hit.dataset.x1, end = +hit.dataset.end;
+  let focusMinute = 0;
+  function at(minute, cx, cy) {
+    const t = data.timeline[minute];
+    const x = x0 + (x1 - x0) * minute / end;
+    cross.setAttribute("x1", x); cross.setAttribute("x2", x); cross.setAttribute("visibility", "visible");
+    const label = minute + "' · " + data.home + " " + t.home + ", " + data.away + " " + t.away
+      + (t.notes.length ? " · " + t.notes.join("; ") : "");
+    show(t.home + "–" + t.away, label, cx, cy);
+  }
+  hit.addEventListener("pointermove", function (e) {
+    const box = hit.ownerSVGElement.getBoundingClientRect();
+    const vb = hit.ownerSVGElement.viewBox.baseVal;
+    const x = (e.clientX - box.left) * vb.width / box.width;
+    focusMinute = Math.max(0, Math.min(end, Math.round((x - x0) / (x1 - x0) * end)));
+    at(focusMinute, e.clientX, e.clientY);
+  });
+  hit.addEventListener("pointerleave", function () { cross.setAttribute("visibility", "hidden"); hide(); });
+  hit.addEventListener("keydown", function (e) {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+    e.preventDefault();
+    focusMinute = Math.max(0, Math.min(end, focusMinute + (e.key === "ArrowRight" ? 1 : -1)));
+    const r = hit.getBoundingClientRect();
+    at(focusMinute, r.left + r.width * focusMinute / end, r.top);
+  });
+  hit.addEventListener("blur", function () { cross.setAttribute("visibility", "hidden"); hide(); });
+})();
+</script>
+{% endblock %}

@@ -20,7 +20,7 @@ def main(argv: list[str] | None = None) -> int:
     fetch_p.add_argument("--source", choices=["nrl", "sportsdb"], default="nrl",
                          help="Data source (default: nrl.com)")
 
-    sub.add_parser("schedule", help="Long-running scheduler: weekly fetch Monday 01:00 Sydney")
+    sub.add_parser("schedule", help="Long-running scheduler: weekly fetch Monday 01:00, player ratings nightly (Sydney)")
 
     backfill_p = sub.add_parser("backfill-odds", help="Backfill historical bookie odds from aussportsbetting.com")
     backfill_p.add_argument("--from", dest="min_season", type=int, default=2021)
@@ -30,9 +30,45 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("fetch-players", help="Refresh zerotackle player ratings")
 
+    sub.add_parser("fetch-players-monthly",
+                   help="Import zerotackle monthly rating blocks into player_rating_history "
+                        "(idempotent; used for as-of Player Ratings backfills)")
+
+    refill_p = sub.add_parser("refill",
+        help="Repair: fill NULL picks in locked predictions after backfilling source "
+             "data (odds/team lists/monthly ratings), then re-blend the affected "
+             "rounds' recommendations. Never touches non-NULL or faithful rows.")
+    refill_p.add_argument("--season", type=int, required=True)
+    refill_p.add_argument("--recalc", action="store_true",
+                          help="Also re-run every backfilled (is_backfilled=1) row with "
+                               "current as-of data, not just NULL picks. Faithful rows "
+                               "are still never touched.")
+
     tl_p = sub.add_parser("fetch-team-lists", help="Fetch team lists (default: upcoming round)")
     tl_p.add_argument("--season", type=int, default=None)
     tl_p.add_argument("--round", dest="round_num", type=int, default=None)
+
+    ps_p = sub.add_parser("fetch-player-stats",
+        help="Fetch per-player match stats from nrl.com match centres "
+             "(default: every completed match that has none yet)")
+    ps_p.add_argument("--season", type=int, default=None)
+    ps_p.add_argument("--round", dest="round_num", type=int, default=None)
+    ps_p.add_argument("--refetch", action="store_true",
+                      help="Re-download matches that already have stats")
+    ps_p.add_argument("--backfill-urls", action="store_true",
+                      help="First fill missing match-centre URLs for --season from "
+                           "the nrl.com draw (URL only; scores untouched)")
+
+    cmp_p = sub.add_parser("compare-lineups",
+        help="Compare announced team lists with who actually played, and what the "
+             "difference does to Player Form / Player Ratings / Final Tip accuracy")
+    cmp_p.add_argument("--seasons", type=str, required=True, help="e.g. 2023,2024,2025")
+
+    sum_p = sub.add_parser("summarise",
+        help="Generate post-game summaries (facts + write-up) for completed matches")
+    sum_p.add_argument("--match", dest="match_id", type=int, default=None)
+    sum_p.add_argument("--season", type=int, default=None)
+    sum_p.add_argument("--round", dest="round_num", type=int, default=None)
 
     rec_p = sub.add_parser("reconstruct-recommendation",
         help="One-off: rebuild locked 'recommendation' rows for past rounds using a "
@@ -41,6 +77,9 @@ def main(argv: list[str] | None = None) -> int:
     rec_p.add_argument("--season", type=int, required=True)
     rec_p.add_argument("--round", dest="round_num", type=int, default=None,
                        help="Single round; omit to reconstruct every completed round in the season")
+    rec_p.add_argument("--include-faithful", action="store_true",
+                       help="Also overwrite Final Tips made before kickoff (flagged backfilled). "
+                            "Use after changing which predictors the Final Tip blends.")
 
     train_p = sub.add_parser("train-recommender", help="Train recommendation weights + run leave-one-season-out backtest")
     train_p.add_argument("--last-n", type=int, default=3,
@@ -100,12 +139,77 @@ def main(argv: list[str] | None = None) -> int:
               f"{s['skipped']} skipped ({s['total_in_db']} total in DB)")
         return 0
 
+    if args.cmd == "fetch-players-monthly":
+        from nrltip.ingest.fetch_player_ratings import fetch_monthly
+        s = fetch_monthly()
+        print(f"Monthly ratings: {s['months']} "
+              f"({s['players_added']} new players, {s['skipped']} skipped)")
+        return 0
+
+    if args.cmd == "refill":
+        from nrltip.refill import recalc_season, refill_season
+        if args.recalc:
+            s = recalc_season(args.season)
+            print(f"Recalculated: {s['changed'] or 'nothing changed'}")
+        else:
+            s = refill_season(args.season)
+            print(f"Filled: {s['filled'] or 'nothing'}")
+        for rb in s["reblended"]:
+            print(f"  R{rb['round']}: re-blended {rb['rebuilt']} recommendations"
+                  + (f" ({rb['error']})" if rb.get("error") else ""))
+        return 0
+
     if args.cmd == "fetch-team-lists":
         from nrltip.ingest.fetch_team_lists import fetch
         s = fetch(args.season, args.round_num)
         print(f"Team lists: {s['matches_processed']} matches, "
               f"{s['players_inserted']} players inserted, "
               f"{s['missing_players']} unmatched")
+        return 0
+
+    if args.cmd == "fetch-player-stats":
+        from nrltip.ingest.fetch_player_stats import backfill_urls, fetch
+        if args.backfill_urls:
+            if args.season is None:
+                parser.error("--backfill-urls needs --season")
+            u = backfill_urls(args.season)
+            print(f"Match-centre URLs: {u['filled']} filled, {u['unmatched']} unmatched")
+        s = fetch(args.season, args.round_num, refetch=args.refetch)
+        print(f"Player stats: {s['matches_processed']} matches, {s['rows_written']} rows, "
+              f"{s['failed']} failed, {s['new_players']} new players")
+        return 0
+
+    if args.cmd == "compare-lineups":
+        from nrltip.lineup_compare import compare
+        r = compare([int(x) for x in args.seasons.split(",")])
+        print(f"Sides compared: {r['sides']}; changed after announcement: "
+              f"{r['sides_changed']} ({r['sides_changed'] / max(r['sides'], 1):.0%}); "
+              f"announced players who didn't play: {r['players_out']} "
+              f"({r['outs_seen_in_latest_snapshot']} caught by our last pre-kickoff capture)")
+        for name, (c, n) in r["accuracy"].items():
+            print(f"  {name:28s} {c}/{n} = {c / max(n, 1):.1%}")
+        for name, (right, n) in r["flips"].items():
+            print(f"  {name}: pick changed in {n} games; actual lineup right in {right}")
+        return 0
+
+    if args.cmd == "summarise":
+        from nrltip.db import connect
+        from nrltip.summaries import generate
+        if args.match_id is not None:
+            ids = [args.match_id]
+        elif args.season is not None and args.round_num is not None:
+            conn = connect()
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM matches WHERE season=? AND round=? AND completed=1 "
+                "ORDER BY kickoff_utc", (args.season, args.round_num))]
+            conn.close()
+        else:
+            parser.error("give --match, or --season and --round")
+        for mid in ids:
+            try:
+                print(f"  match {mid}: {generate(mid)}")
+            except ValueError as e:
+                print(f"  match {mid}: skipped ({e})")
         return 0
 
     if args.cmd == "recompute":
@@ -117,10 +221,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "reconstruct-recommendation":
         from nrltip.reconstruct import reconstruct_round, reconstruct_season
         if args.round_num is not None:
-            s = reconstruct_round(args.season, args.round_num)
+            s = reconstruct_round(args.season, args.round_num,
+                                  include_faithful=args.include_faithful)
             print(s)
         else:
-            results = reconstruct_season(args.season)
+            results = reconstruct_season(args.season, include_faithful=args.include_faithful)
             total_rebuilt = sum(r["rebuilt"] for r in results)
             total_matches = sum(r["matches"] for r in results)
             print(f"Reconstructed {total_rebuilt}/{total_matches} matches across "

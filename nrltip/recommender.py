@@ -14,8 +14,9 @@ Two entry points:
   other seasons and report accuracy on the held-out one. Prints a table and
   returns it.
 
-The model is intentionally small (one LogReg with 8 inputs + intercept) so it
-generalises well and is cheap to retrain after every weekly fetch.
+The model is intentionally small (one LogReg over the blended predictors +
+intercept) so it generalises well and is cheap to retrain after every weekly
+fetch.
 """
 from __future__ import annotations
 
@@ -27,8 +28,14 @@ from sklearn.linear_model import LogisticRegression
 
 from nrltip.predictors import REGISTRY
 
+# The Final Tip blends only these. A walk-forward backtest over 2024–26
+# (retrain before each round, earlier matches only) had this trio at 64.8% vs
+# 63.5% for blending every predictor; the others add noise or carry negative
+# weights. The rest stay on the dashboard as standalone picks.
+BLEND_PREDICTORS: tuple[str, ...] = ("odds", "player_form", "elo")
+
 # Stable ordering so cached weights line up with feature columns.
-PREDICTOR_ORDER: list[str] = sorted(REGISTRY.keys())
+PREDICTOR_ORDER: list[str] = sorted(n for n in BLEND_PREDICTORS if n in REGISTRY)
 MISSING_P_HOME = 0.5  # neutral fallback when a predictor has no opinion
 
 
@@ -95,6 +102,50 @@ def _load_features(conn: sqlite3.Connection,
     return X, y
 
 
+MIN_CALIBRATION_ROWS = 200
+
+
+def _logit(p: float) -> float:
+    import math
+    p = min(max(p, 0.500001), 0.999)  # picked-side prob is always >= 0.5
+    return math.log(p / (1.0 - p))
+
+
+def _fit_calibration(conn: sqlite3.Connection,
+                     seasons: Iterable[int],
+                     as_of_utc: str | None = None) -> dict | None:
+    """Platt scaling: fit sigmoid(a*logit(p) + b) mapping the Final Tip's stated
+    confidence to its actual strike rate, using stored locked recommendation
+    rows joined to outcomes. Those rows were produced by earlier weekly models,
+    so this is close to out-of-sample. Returns None when history is too thin."""
+    seasons = list(seasons)
+    if not seasons:
+        return None
+    where = ["p.predictor_name = 'recommendation'", "p.locked_at IS NOT NULL",
+             "p.picked_team_id IS NOT NULL", "p.probability IS NOT NULL",
+             "m.completed = 1", "m.home_score != m.away_score",
+             f"m.season IN ({','.join('?' * len(seasons))})"]
+    params: list = list(seasons)
+    if as_of_utc is not None:
+        where.append("datetime(m.kickoff_utc) < datetime(?)")
+        params.append(as_of_utc)
+    rows = conn.execute(
+        f"""SELECT p.probability AS prob,
+                   (p.picked_team_id = CASE WHEN m.home_score > m.away_score
+                                            THEN m.home_team_id ELSE m.away_team_id END) AS correct
+            FROM predictions p JOIN matches m ON m.id = p.match_id
+            WHERE {' AND '.join(where)}""",
+        params,
+    ).fetchall()
+    if len(rows) < MIN_CALIBRATION_ROWS:
+        return None
+    X = [[_logit(r["prob"])] for r in rows]
+    y = [int(r["correct"]) for r in rows]
+    cal = LogisticRegression(max_iter=500, C=1.0).fit(X, y)
+    return {"a": float(cal.coef_[0][0]), "b": float(cal.intercept_[0]),
+            "n_rows": len(rows)}
+
+
 def train(conn: sqlite3.Connection,
           exclude_season: int | None = None,
           seasons: Iterable[int] | None = None,
@@ -127,15 +178,18 @@ def train(conn: sqlite3.Connection,
     weights = dict(zip(PREDICTOR_ORDER, [float(w) for w in model.coef_[0]]))
     intercept = float(model.intercept_[0])
 
+    calibration = _fit_calibration(conn, training_seasons, as_of_utc=as_of_utc)
+
     if persist:
         conn.execute("DELETE FROM recommender_model WHERE id = 1")
         conn.execute(
             """INSERT INTO recommender_model
                (id, intercept, weights_json, predictor_order_json,
-                training_seasons_json, n_training_matches)
-               VALUES (1, ?, ?, ?, ?, ?)""",
+                training_seasons_json, n_training_matches, calibration_json)
+               VALUES (1, ?, ?, ?, ?, ?, ?)""",
             (intercept, json.dumps(weights), json.dumps(PREDICTOR_ORDER),
-             json.dumps(training_seasons), len(X)),
+             json.dumps(training_seasons), len(X),
+             json.dumps(calibration) if calibration else None),
         )
         conn.commit()
 
@@ -144,6 +198,7 @@ def train(conn: sqlite3.Connection,
         "intercept": intercept,
         "training_seasons": training_seasons,
         "n_training_matches": len(X),
+        "calibration": calibration,
     }
 
 
@@ -151,6 +206,8 @@ def load_model(conn: sqlite3.Connection) -> dict | None:
     row = conn.execute("SELECT * FROM recommender_model WHERE id = 1").fetchone()
     if not row:
         return None
+    keys = row.keys()
+    calibration_raw = row["calibration_json"] if "calibration_json" in keys else None
     return {
         "intercept": row["intercept"],
         "weights": json.loads(row["weights_json"]),
@@ -158,17 +215,31 @@ def load_model(conn: sqlite3.Connection) -> dict | None:
         "trained_at": row["trained_at"],
         "training_seasons": json.loads(row["training_seasons_json"]),
         "n_training_matches": row["n_training_matches"],
+        "calibration": json.loads(calibration_raw) if calibration_raw else None,
     }
 
 
 def predict_p_home(model: dict, p_home_by_predictor: dict[str, float]) -> float:
-    """Apply trained weights to per-predictor P(home) values; sigmoid -> P(home)."""
+    """Apply trained weights to per-predictor P(home) values; sigmoid -> P(home).
+
+    When the model carries Platt calibration, the picked side's confidence is
+    remapped to its historical strike rate. Calibration is monotone, so the
+    pick itself never changes — only how confident we claim to be."""
     import math
     z = model["intercept"]
     for name, w in model["weights"].items():
         p = p_home_by_predictor.get(name, MISSING_P_HOME)
         z += w * p
-    return 1.0 / (1.0 + math.exp(-z))
+    p_home = 1.0 / (1.0 + math.exp(-z))
+
+    cal = model.get("calibration")
+    if not cal:
+        return p_home
+    p_pick = max(p_home, 1.0 - p_home)
+    zc = cal["a"] * _logit(p_pick) + cal["b"]
+    p_cal = 1.0 / (1.0 + math.exp(-zc))
+    p_cal = max(p_cal, 0.5)  # calibration adjusts confidence, never flips the pick
+    return p_cal if p_home >= 0.5 else 1.0 - p_cal
 
 
 def backtest(conn: sqlite3.Connection, last_n: int | None = None) -> list[dict]:

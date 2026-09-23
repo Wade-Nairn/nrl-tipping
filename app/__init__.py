@@ -4,6 +4,9 @@ from __future__ import annotations
 import os
 
 from flask import Flask
+from flask_compress import Compress
+
+from nrltip.rounds import round_name, round_short
 
 # Casual nicknames for the "Our Pick" line and similar tight spaces.
 # Full club names stay in the headline "team vs team" row.
@@ -51,6 +54,9 @@ TEAM_LOGO_SLUGS: dict[str, str] = {
 
 def create_app() -> Flask:
     app = Flask(__name__)
+    # Gzip responses: the dashboard is ~700KB of HTML; compressed it fits the
+    # kernel socket buffer, so a slow/stalled client can't pin a worker mid-send.
+    Compress(app)
     # SECRET_KEY is required for flash messages. Outside explicit dev mode a
     # missing key is a hard error: the old per-process os.urandom fallback
     # meant each gunicorn worker signed cookies with a different key, so
@@ -73,6 +79,9 @@ def create_app() -> Flask:
         if not team_name:
             return team_name or ""
         return TEAM_NICKNAMES.get(team_name, team_name)
+
+    app.add_template_filter(round_name, "round_name")
+    app.add_template_filter(round_short, "round_short")
 
     _logos_dir = os.path.join(app.root_path, "static", "logos")
 

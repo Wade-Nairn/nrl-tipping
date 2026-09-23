@@ -118,6 +118,76 @@ def test_odds_predictor_ignores_late_snapshots(conn):
     assert pred.picked_team_id == 1, "must use the pre-kickoff snapshot (home fav)"
 
 
+def _db_path(conn) -> str:
+    return conn.execute("PRAGMA database_list").fetchone()[2]
+
+
+def test_refill_fills_null_rows_only(conn):
+    """refill fills NULL locked picks (flagged backfilled) and never touches
+    non-NULL rows; a second run is a no-op."""
+    from nrltip.refill import refill_season
+
+    kickoff = datetime.now(timezone.utc) - timedelta(days=7)
+    _add_match(conn, 200, kickoff)
+    pre = (kickoff - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        """INSERT INTO odds_snapshots (match_id, bookmaker, home_decimal, away_decimal, fetched_at)
+           VALUES (200, 'test', 1.30, 3.50, ?)""", (pre,))
+    conn.execute(
+        """INSERT INTO predictions (match_id, predictor_name, picked_team_id, probability,
+                                    locked_at, is_backfilled)
+           VALUES (200, 'odds', NULL, NULL, CURRENT_TIMESTAMP, 0),
+                  (200, 'elo',  2,    0.777, CURRENT_TIMESTAMP, 0)""")
+    conn.commit()
+
+    result = refill_season(2025, db_path=_db_path(conn))
+    assert result["filled"].get("odds") == 1
+
+    odds_row = conn.execute(
+        "SELECT * FROM predictions WHERE match_id=200 AND predictor_name='odds'").fetchone()
+    assert odds_row["picked_team_id"] == 1  # home favourite from the pre-kickoff snapshot
+    assert odds_row["is_backfilled"] == 1
+    assert odds_row["locked_at"] is not None
+
+    elo_row = conn.execute(
+        "SELECT picked_team_id, probability, is_backfilled FROM predictions "
+        "WHERE match_id=200 AND predictor_name='elo'").fetchone()
+    assert tuple(elo_row) == (2, 0.777, 0), "non-NULL faithful row must be untouched"
+
+    again = refill_season(2025, db_path=_db_path(conn))
+    assert not again["filled"], "second refill must be a no-op"
+
+
+def test_elo_news_uses_month_block_as_of(conn):
+    """A match must use the last month block that finished before kickoff."""
+    from nrltip.predictors.elo_news import _team_avg_rating
+
+    kickoff = datetime(2026, 6, 27, 9, 0, tzinfo=timezone.utc)
+    _add_match(conn, 201, kickoff)
+    # 13 rated players per side so MIN_RATED_PLAYERS is satisfied.
+    for i in range(26):
+        team = 1 if i < 13 else 2
+        conn.execute(
+            """INSERT INTO players (id, name, name_key, team_id, rating)
+               VALUES (?, ?, ?, ?, 1000)""",
+            (300 + i, f"P {i}", f"p {i}", team))
+        conn.execute(
+            """INSERT INTO match_players (match_id, team_id, player_id, is_on_field)
+               VALUES (201, ?, ?, 1)""", (team, 300 + i))
+        # Month blocks are stamped at month end (votes cast during the month).
+        # May says 2000, June says 500 — a June 27 match must see May's 2000,
+        # since June's votes include ones cast after kickoff.
+        conn.execute(
+            """INSERT INTO player_rating_history (player_id, rating, fetched_at)
+               VALUES (?, 2000, '2026-05-31 23:59:59'), (?, 500, '2026-06-30 23:59:59')""",
+            (300 + i, 300 + i))
+    conn.commit()
+
+    avg, n = _team_avg_rating(conn, 201, 1, as_of=kickoff)
+    assert n == 13
+    assert avg == 2000, "must use the finished May block, not June or the current snapshot"
+
+
 def test_fetch_results_never_regresses_completed_match(conn, monkeypatch, tmp_path):
     """A stale not-finished payload must not un-complete a stored result."""
     from nrltip.ingest import fetch_results

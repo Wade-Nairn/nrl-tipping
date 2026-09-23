@@ -111,7 +111,8 @@ CREATE TABLE IF NOT EXISTS recommender_model (
     weights_json TEXT NOT NULL,
     predictor_order_json TEXT NOT NULL,
     training_seasons_json TEXT NOT NULL,
-    n_training_matches INTEGER NOT NULL
+    n_training_matches INTEGER NOT NULL,
+    calibration_json TEXT              -- Platt {a, b} mapping stated -> true confidence
 );
 
 CREATE TABLE IF NOT EXISTS players (
@@ -137,6 +138,59 @@ CREATE TABLE IF NOT EXISTS match_players (
     PRIMARY KEY (match_id, player_id)
 );
 CREATE INDEX IF NOT EXISTS idx_match_players_match ON match_players(match_id);
+
+-- Append-only history of every team list scraped for a match (match_players
+-- only holds the latest). Stage — announced vs pre-kickoff — is derived from
+-- captured_at relative to kickoff.
+CREATE TABLE IF NOT EXISTS team_list_snapshots (
+    match_id INTEGER NOT NULL REFERENCES matches(id),
+    team_id INTEGER NOT NULL REFERENCES teams(id),
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    jersey_number INTEGER,
+    position TEXT,
+    captured_at TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (match_id, player_id, captured_at)
+);
+CREATE INDEX IF NOT EXISTS idx_team_list_snapshots_match
+    ON team_list_snapshots(match_id, captured_at);
+
+-- Per-player box score from the nrl.com match centre (completed matches only).
+-- Feeds the Player Form predictor; only players who took the field are stored.
+CREATE TABLE IF NOT EXISTS player_match_stats (
+    match_id INTEGER NOT NULL REFERENCES matches(id),
+    team_id INTEGER NOT NULL REFERENCES teams(id),
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    minutes INTEGER,
+    run_metres INTEGER,
+    post_contact_metres INTEGER,
+    line_breaks INTEGER,
+    line_break_assists INTEGER,
+    tackle_breaks INTEGER,
+    tries INTEGER,
+    try_assists INTEGER,
+    offloads INTEGER,
+    tackles INTEGER,
+    missed_tackles INTEGER,
+    errors INTEGER,
+    penalties INTEGER,
+    kick_metres INTEGER,
+    kicks_defused INTEGER,
+    intercepts INTEGER,
+    fantasy_points INTEGER,
+    PRIMARY KEY (match_id, player_id)
+);
+CREATE INDEX IF NOT EXISTS idx_player_match_stats_player ON player_match_stats(player_id);
+
+-- Post-game summaries (see nrltip.summaries): the facts every number on the
+-- page comes from, plus the generated write-up. Regenerated when data changes.
+CREATE TABLE IF NOT EXISTS match_summaries (
+    match_id INTEGER PRIMARY KEY REFERENCES matches(id),
+    facts_json TEXT NOT NULL,
+    text_json TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    generated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS scrape_runs (
     id INTEGER PRIMARY KEY,
@@ -175,6 +229,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     if "match_centre_url" not in existing:
         conn.execute("ALTER TABLE matches ADD COLUMN match_centre_url TEXT")
 
+    model_cols = {row[1] for row in conn.execute("PRAGMA table_info(recommender_model)")}
+    if "calibration_json" not in model_cols:
+        conn.execute("ALTER TABLE recommender_model ADD COLUMN calibration_json TEXT")
+
     pred_cols = {row[1] for row in conn.execute("PRAGMA table_info(predictions)")}
     if "locked_at" not in pred_cols:
         conn.execute("ALTER TABLE predictions ADD COLUMN predicted_at TEXT")
@@ -187,6 +245,15 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             """UPDATE predictions SET locked_at = created_at, is_backfilled = 1
                WHERE match_id IN (SELECT id FROM matches WHERE completed = 1)""")
+
+    # Monthly zerotackle blocks were once stamped at the 1st of their month,
+    # which let a match see votes cast after it kicked off. Move them to the
+    # month's last second (see fetch_player_ratings.fetch_monthly). Idempotent:
+    # rewritten rows no longer match the pattern.
+    conn.execute(
+        """UPDATE player_rating_history
+           SET fetched_at = datetime(fetched_at, '+1 month', '-1 second')
+           WHERE fetched_at LIKE '____-__-01 00:00:00'""")
 
     # Backfilled historical odds are closing odds, but earlier backfills stamped
     # them with the wall-clock time of the backfill run — anchor them just

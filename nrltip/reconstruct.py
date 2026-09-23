@@ -15,9 +15,9 @@ per-predictor predictions, and writes the resulting Final Tip into the
 using the fully-trained model.
 
 Caveats:
-- Player ratings (Team News predictor) only exist as one current snapshot;
-  there's no historical version, so the team_news pick is whatever the
-  predictor outputs given today's ratings. Drift is small over a few days.
+- Faithful rows (made before kickoff) are skipped unless
+  ``include_faithful=True`` — used when the blend itself changes and the
+  whole season should reflect it. Overwritten rows are flagged backfilled.
 - This only updates the ``recommendation`` row. Per-predictor rows stay as
   they are — they're already as_of-correct for the predictors themselves.
 """
@@ -29,7 +29,8 @@ from nrltip import recommender
 from nrltip.db import connect
 
 
-def reconstruct_round(season: int, round_num: int, db_path=None) -> dict:
+def reconstruct_round(season: int, round_num: int, db_path=None,
+                      include_faithful: bool = False) -> dict:
     conn = connect(db_path)
     matches = conn.execute(
         """SELECT id, kickoff_utc, home_team_id, away_team_id
@@ -53,8 +54,19 @@ def reconstruct_round(season: int, round_num: int, db_path=None) -> dict:
         return {"season": season, "round": round_num, "matches": len(matches),
                 "rebuilt": 0, "error": str(e)}
 
-    rebuilt = 0
+    rebuilt = skipped_faithful = 0
     for m in matches:
+        # By default never overwrite a recommendation that was genuinely made
+        # before kickoff — reconstruction only improves reconstructed rows.
+        faithful = not include_faithful and conn.execute(
+            """SELECT 1 FROM predictions
+               WHERE match_id = ? AND predictor_name = 'recommendation'
+                 AND is_backfilled = 0""",
+            (m["id"],),
+        ).fetchone()
+        if faithful:
+            skipped_faithful += 1
+            continue
         rows = conn.execute(
             """SELECT predictor_name, picked_team_id, probability
                FROM predictions
@@ -101,6 +113,7 @@ def reconstruct_round(season: int, round_num: int, db_path=None) -> dict:
     summary = {
         "season": season, "round": round_num,
         "matches": len(matches), "rebuilt": rebuilt,
+        "skipped_faithful": skipped_faithful,
         "cutoff_utc": cutoff,
         "training_seasons": model["training_seasons"],
         "n_training_matches": model["n_training_matches"],
@@ -109,7 +122,8 @@ def reconstruct_round(season: int, round_num: int, db_path=None) -> dict:
     return summary
 
 
-def reconstruct_season(season: int, db_path=None) -> list[dict]:
+def reconstruct_season(season: int, db_path=None,
+                       include_faithful: bool = False) -> list[dict]:
     conn = connect(db_path)
     rounds = [r["round"] for r in conn.execute(
         "SELECT DISTINCT round FROM matches WHERE season=? AND completed=1 ORDER BY round",
@@ -118,7 +132,8 @@ def reconstruct_season(season: int, db_path=None) -> list[dict]:
     conn.close()
     out = []
     for rn in rounds:
-        summary = reconstruct_round(season, rn, db_path=db_path)
+        summary = reconstruct_round(season, rn, db_path=db_path,
+                                    include_faithful=include_faithful)
         out.append(summary)
         print(f"  S{season} R{rn}: rebuilt {summary['rebuilt']}/{summary['matches']}",
               file=sys.stderr)

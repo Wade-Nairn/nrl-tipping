@@ -3,10 +3,10 @@
 For each match with a ``match_centre_url`` we fetch the page, parse the q-data
 JSON blob, and extract ``match.homeTeam.players`` + ``match.awayTeam.players``.
 
-Each player is matched against the local ``players`` table by lowercase
-"firstname lastname". Players we don't recognise (academy call-ups, fringe
-NRL players not yet rated) are skipped — they'd contribute nothing to the
-rating-based predictor anyway.
+Each player is resolved to the local ``players`` table by nrl.com player id,
+then by lowercase "firstname lastname" (see ``player_ids``). Players we've
+never seen (academy call-ups, fringe players zerotackle doesn't rate) get an
+unrated row so the Player Form predictor still sees the full lineup.
 
 By default we fetch only the upcoming round; pass ``season`` + ``round_num``
 to scrape a specific one for backfill/testing.
@@ -22,17 +22,11 @@ from datetime import datetime, timezone
 
 from nrltip.db import connect, init_schema
 from nrltip.ingest import get_with_retry
+from nrltip.ingest.player_ids import PlayerResolver
 
 BASE = "https://www.nrl.com"
 USER_AGENT = "Mozilla/5.0 (compatible; nrl-tipping/0.1)"
 _QDATA_RE = re.compile(r'q-data="([^"]+)"')
-
-
-def _normalise_name(first: str, last: str) -> str:
-    s = f"{first.strip()} {last.strip()}".lower()
-    s = re.sub(r"[^\w\s'-]", "", s)
-    s = re.sub(r"\s+", " ", s)
-    return s
 
 
 def _scrape_one(url: str) -> dict | None:
@@ -80,27 +74,70 @@ def _pick_matches(conn, season: int | None, round_num: int | None) -> list:
     ).fetchall()
 
 
+def parse_lineup(match_data: dict, home_team_id: int, away_team_id: int,
+                 resolver: PlayerResolver) -> tuple[list[tuple], int]:
+    """Return ([(team_id, player_id, jersey, position, is_on_field)], n_listed)
+    from a match-centre payload (live or archived)."""
+    rows: list[tuple] = []
+    listed = 0
+    for side, team_id in (("homeTeam", home_team_id), ("awayTeam", away_team_id)):
+        for p in (match_data.get(side) or {}).get("players", []):
+            listed += 1
+            player_id = resolver.resolve(
+                p.get("playerId"), p.get("firstName") or "",
+                p.get("lastName") or "", team_id, p.get("position"))
+            if player_id is not None:
+                rows.append((team_id, player_id, p.get("number"), p.get("position"),
+                             1 if p.get("isOnField") else 0))
+    return rows, listed
+
+
+def save_snapshot(cur, match_id: int, lineup: list[tuple], captured_at: str,
+                  source: str) -> None:
+    cur.executemany(
+        """INSERT OR IGNORE INTO team_list_snapshots
+            (match_id, team_id, player_id, jersey_number, position, captured_at, source)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        [(match_id, t, pid, num, pos, captured_at, source)
+         for t, pid, num, pos, _ in lineup])
+
+
 def fetch(season: int | None = None, round_num: int | None = None,
-          db_path=None, delay: float = 0.5) -> dict:
+          db_path=None, delay: float = 0.5,
+          match_ids: list[int] | None = None) -> dict:
+    """Refresh team lists. Default: the upcoming round, skipping matches that
+    have kicked off so ``match_players`` keeps the last pre-kickoff list.
+    ``season``+``round_num`` or ``match_ids`` select explicitly (backfills and
+    the pre-kickoff job). Every successful scrape is also appended to
+    ``team_list_snapshots``."""
     conn = connect(db_path)
     init_schema(conn)
     cur = conn.cursor()
 
-    matches = _pick_matches(conn, season, round_num)
+    if match_ids:
+        matches = conn.execute(
+            f"""SELECT id, season, round, kickoff_utc, home_team_id, away_team_id,
+                       match_centre_url
+                FROM matches WHERE id IN ({','.join('?' * len(match_ids))})
+                  AND match_centre_url IS NOT NULL ORDER BY kickoff_utc""",
+            match_ids,
+        ).fetchall()
+    else:
+        matches = _pick_matches(conn, season, round_num)
+        if season is None or round_num is None:
+            now = datetime.now(timezone.utc)
+            matches = [m for m in matches if _kickoff(m["kickoff_utc"]) > now]
     if not matches:
         conn.close()
         return {"matches_processed": 0, "players_inserted": 0,
                 "missing_players": 0, "missing_url": 0}
 
-    name_to_player_id = {row["name_key"]: row["id"]
-                         for row in cur.execute("SELECT id, name_key FROM players")}
+    resolver = PlayerResolver(cur)
 
     processed = inserted = missing_player = 0
     for m in matches:
-        url = m["match_centre_url"]
-        if not url:
-            continue
-        full_url = url if url.startswith("http") else BASE + url
+        full_url = m["match_centre_url"]
+        full_url = full_url if full_url.startswith("http") else BASE + full_url
         match_data = _scrape_one(full_url)
         if match_data is None:
             print(f"  ! could not fetch {full_url}", file=sys.stderr)
@@ -108,39 +145,26 @@ def fetch(season: int | None = None, round_num: int | None = None,
 
         # Parse the new lineup BEFORE touching the DB, so an empty or
         # not-yet-posted payload can't wipe a previously-scraped team list.
-        raw_players = 0
-        to_insert: list[tuple] = []
-        for side, team_id in (("homeTeam", m["home_team_id"]),
-                              ("awayTeam", m["away_team_id"])):
-            for p in match_data.get(side, {}).get("players", []):
-                raw_players += 1
-                first = p.get("firstName") or ""
-                last = p.get("lastName") or ""
-                key = _normalise_name(first, last)
-                player_id = name_to_player_id.get(key)
-                if player_id is None:
-                    missing_player += 1
-                    continue
-                to_insert.append(
-                    (m["id"], team_id, player_id,
-                     p.get("number"), p.get("position"),
-                     1 if p.get("isOnField") else 0))
-
-        if raw_players < 26 or not to_insert:  # 13 on-field per side minimum
+        lineup, listed = parse_lineup(match_data, m["home_team_id"],
+                                      m["away_team_id"], resolver)
+        missing_player += listed - len(lineup)
+        if listed < 26 or not lineup:  # 13 on-field per side minimum
             print(f"  ! match {m['id']}: lineup looks incomplete "
-                  f"({raw_players} listed, {len(to_insert)} recognised) — keeping existing list",
+                  f"({listed} listed, {len(lineup)} recognised) — keeping existing list",
                   file=sys.stderr)
             continue
 
+        captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        save_snapshot(cur, m["id"], lineup, captured_at, "nrl.com")
         # Replace inside one transaction so a failure can't leave the list wiped.
         cur.execute("DELETE FROM match_players WHERE match_id = ?", (m["id"],))
         cur.executemany(
             """INSERT OR REPLACE INTO match_players
                 (match_id, team_id, player_id, jersey_number, position, is_on_field)
                VALUES (?, ?, ?, ?, ?, ?)""",
-            to_insert,
+            [(m["id"], *row) for row in lineup],
         )
-        inserted += len(to_insert)
+        inserted += len(lineup)
         processed += 1
         conn.commit()
         time.sleep(delay)
@@ -148,7 +172,13 @@ def fetch(season: int | None = None, round_num: int | None = None,
     conn.close()
     return {"matches_processed": processed,
             "players_inserted": inserted,
-            "missing_players": missing_player}
+            "missing_players": missing_player,
+            "new_players": resolver.inserted}
+
+
+def _kickoff(s: str) -> datetime:
+    ko = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return ko if ko.tzinfo else ko.replace(tzinfo=timezone.utc)
 
 
 if __name__ == "__main__":

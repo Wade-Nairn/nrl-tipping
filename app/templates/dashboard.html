@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ season }}{% if round %} - Round {{ round }}{% endif %} · NRL Tipping Club{% endblock %}
+{% block title %}{{ season }}{% if round %} - {{ round | round_name }}{% endif %} · NRL Tipping Club{% endblock %}
 
 {# ───── helpers ───── #}
 {# Interpolate hue from amber (38) at <=50% confidence to deep green (130) at 100%.
@@ -31,31 +31,24 @@
       {% set home_logo = m.home_team.name | team_logo %}
       {% set away_logo = m.away_team.name | team_logo %}
       <div class="match-card__teams">
-        <span class="team team--home
+        <div class="team team--home
           {%- if evaluate and m.completed %} {% if winner_id == m.home_team.id %}team--winner{% else %}team--loser{% endif %}{% endif -%}">
-          {{ m.home_team.name }}
-        </span>
-        <span class="team-center">
           {% if home_logo %}
             <img class="team-logo" src="{{ url_for('static', filename='logos/' ~ home_logo) }}" alt="" aria-hidden="true">
           {% endif %}
-          <span class="vs">vs</span>
+          <span class="team__name">{{ m.home_team.name | nickname }}</span>
+          {% if m.completed %}<span class="team__score">{{ m.home_score }}</span>{% endif %}
+        </div>
+        <span class="vs">vs</span>
+        <div class="team team--away
+          {%- if evaluate and m.completed %} {% if winner_id == m.away_team.id %}team--winner{% else %}team--loser{% endif %}{% endif -%}">
           {% if away_logo %}
             <img class="team-logo" src="{{ url_for('static', filename='logos/' ~ away_logo) }}" alt="" aria-hidden="true">
           {% endif %}
-        </span>
-        <span class="team team--away
-          {%- if evaluate and m.completed %} {% if winner_id == m.away_team.id %}team--winner{% else %}team--loser{% endif %}{% endif -%}">
-          {{ m.away_team.name }}
-        </span>
-      </div>
-      {% if m.completed %}
-        <div class="match-card__score">
-          <span class="match-card__score-num">{{ m.home_score }}</span>
-          <span class="vs">–</span>
-          <span class="match-card__score-num">{{ m.away_score }}</span>
+          <span class="team__name">{{ m.away_team.name | nickname }}</span>
+          {% if m.completed %}<span class="team__score">{{ m.away_score }}</span>{% endif %}
         </div>
-      {% endif %}
+      </div>
       <div class="match-card__meta">
         <span>{{ m.kickoff_utc.strftime("%a %d %b") }}</span>
         <span class="dot">·</span>
@@ -72,12 +65,17 @@
       {% if mp.prob is not none %}
         {% set hue = conf_hue(mp.prob) %}
         <div class="pick__label">Our Pick</div>
-        <div class="pick__team">
+        <div class="pick__team{% if evaluate and mp.correct == False %} pick__team--wrong{% endif %}">
           {{ mp.team | nickname }}
           {% if evaluate and mp.correct is not none %}
             <span class="pick__check {{ 'pick__check--correct' if mp.correct else 'pick__check--wrong' }}">{{ '✓' if mp.correct else '✗' }}</span>
           {% endif %}
         </div>
+        {% if mp.tier %}
+          <span class="tier-badge tier-badge--{{ mp.tier }}">
+            {%- if mp.tier == 'banker' %}★ Banker{% elif mp.tier == 'lean' %}Lean{% else %}Coin flip{% endif -%}
+          </span>
+        {% endif %}
         <div class="confidence">
           <div class="confidence__bar">
             <div class="confidence__fill"
@@ -96,6 +94,9 @@
       {% endif %}
     </div>
 
+    {% if evaluate and summary_ids and m.id in summary_ids %}
+      <a class="summary-link" href="/match/{{ m.id }}">Match summary →</a>
+    {% endif %}
     <button class="toggle" data-toggle="{{ expand_id }}" aria-expanded="false">
       How each model picked
       <span class="toggle__chev"></span>
@@ -127,6 +128,22 @@
   </div>
 {% endmacro %}
 
+{# One History tab: round label over the Final Tip's hit rate, tinted by how well it did. #}
+{% macro round_tab(r, active) %}
+  {% set acc = r.accuracy[predictor_names.index('recommendation')] %}
+  {% set pct = (acc.correct / acc.scored * 100) if acc.scored else None %}
+  {% set tier = 'excellent' if pct is not none and pct >= 75
+           else ('good'      if pct is not none and pct >= 50
+           else ('warn'      if pct is not none and pct >= 25
+           else ('bad'       if pct is not none else 'none'))) %}
+  <button type="button" class="round-tab round-tab--{{ tier }}{% if active %} is-active{% endif %}" role="tab"
+          id="round-tab-{{ r.round }}" aria-controls="round-{{ r.round }}"
+          aria-selected="{{ 'true' if active else 'false' }}" data-round-tab="{{ r.round }}">
+    <span class="round-tab__round">{{ r.round | round_short }}</span>
+    <span class="round-tab__result">{{ acc.correct }}/{{ acc.scored }}</span>
+  </button>
+{% endmacro %}
+
 {# ───── content ───── #}
 {% block content %}
   {% if empty %}
@@ -137,7 +154,7 @@
     <header class="site-header">
       <span class="kicker">NRL Tipping Club</span>
       <h1>
-        {% if round %}{{ season }} - Round {{ round }}{% else %}{{ season }}{% endif %}
+        {% if round %}{{ season }} - {{ round | round_name }}{% else %}{{ season }}{% endif %}
       </h1>
       <div class="meta">
         {% if matches %}{{ matches|length }} match{{ '' if matches|length == 1 else 'es' }} this round{% endif %}
@@ -147,7 +164,9 @@
           {% if stats_updated %}
             <div>Stats last calculated {{ stats_updated }}</div>
           {% endif %}
-          <div>Team lists update Tuesday 9pm &amp; Saturday 9am (Sydney time)</div>
+          {% if not season_over %}
+            <div>Team lists update Tuesday 9pm &amp; Saturday 9am (Sydney time)</div>
+          {% endif %}
         </div>
         <button class="info-btn" id="open-predictors-modal" type="button">
           <span class="info-btn__icon">i</span>
@@ -189,8 +208,12 @@
             <p class="predictor-doc__body">Standard Elo, like the chess one. Every team has a rating, you win and you go up, lose and you go down. Bigger wins move you more, and beating a stronger team moves you more too. Home teams get a +70 bonus, and ratings drift back toward the middle each new season to handle roster turnover.</p>
           </div>
           <div class="predictor-doc">
-            <span class="predictor-doc__name">Team News</span>
-            <p class="predictor-doc__body">The only one that actually knows who's running out on the field. Pulls team lists off nrl.com every Tuesday and Saturday, looks up each player's rating on zerotackle.com, then averages the starting 13. When Cleary or Munster sits out, this one notices and the others don't.</p>
+            <span class="predictor-doc__name">Player Ratings</span>
+            <p class="predictor-doc__body">Knows who's actually running out. Pulls team lists off nrl.com every Tuesday and Saturday, looks up each player's rating on zerotackle.com (a fan-voted player Elo, re-scraped every night), then averages the starting side. When Cleary or Munster sits out, this one notices and most of the others don't.</p>
+          </div>
+          <div class="predictor-doc">
+            <span class="predictor-doc__name">Player Form</span>
+            <p class="predictor-doc__body">The same team lists, but judged on what each player has actually done lately: run metres, line breaks, tackle breaks, tackles, errors and so on from the nrl.com match stats, weighted toward their last few games. A small ML model, retrained every round on past games only, works out which of those stats really win matches.</p>
           </div>
           <div class="predictor-doc">
             <span class="predictor-doc__name">Stat Blend</span>
@@ -202,7 +225,7 @@
           </div>
           <div class="predictor-doc">
             <span class="predictor-doc__name predictor-doc__name--special">Final Tip</span>
-            <p class="predictor-doc__body">The big one. Takes every predictor above, works out which ones have actually been useful lately (Bookies and Team News are pulling most of the weight right now), and blends them into a single pick. If you've got no strong gut feeling on a match, just tip whatever this says.</p>
+            <p class="predictor-doc__body">The big one. Blends three predictors — Bookies, Player Form and Power Rating — weighted by how useful each has been lately, into a single pick. Back-testing showed adding the rest only added noise. The percentage is calibrated against history, so 70% really means it wins about 7 times in 10 — picks at 70%+ get the ★ Banker badge, 60–70% is a Lean, and anything under 60% is honestly labelled a Coin flip. If you've got no strong gut feeling on a match, just tip whatever this says.</p>
           </div>
           {% if model %}
             <div class="modal__footer-note">
@@ -213,7 +236,12 @@
       </div>
     </div>
 
-    {% if matches %}
+    {% if season_over %}
+      <div class="season-over">
+        <div class="season-over__title">That's all for this year</div>
+        <p class="season-over__body">Join us again in {{ season + 1 }}.</p>
+      </div>
+    {% elif matches %}
       {% for row in matches %}
         {{ match_card(row, 'up-' ~ loop.index0) }}
       {% endfor %}
@@ -223,6 +251,19 @@
     {% if results %}
       <div class="scoreboard">
         <h2>{{ season }} season scoreboard</h2>
+        {% if tier_totals and (tier_totals.banker.scored or tier_totals.lean.scored or tier_totals.coinflip.scored) %}
+          <div class="tier-strip">
+            {% for t, label in [('banker', '★ Bankers'), ('lean', 'Leans'), ('coinflip', 'Coin flips')] %}
+              {% set tt = tier_totals[t] %}
+              {% if tt.scored %}
+                <span class="tier-strip__item tier-strip__item--{{ t }}">
+                  {{ label }} {{ tt.correct }}/{{ tt.scored }}
+                  ({{ (tt.correct / tt.scored * 100) | round | int }}%)
+                </span>
+              {% endif %}
+            {% endfor %}
+          </div>
+        {% endif %}
         <div class="scoreboard__grid">
           {% set max_acc = (season_totals|selectattr('scored')|map(attribute='correct')|list) %}
           {% for name in predictor_names %}
@@ -243,36 +284,36 @@
 
     {# Round nav for historical rounds #}
     {% if results %}
-      <h2 style="margin-top:36px; font-size: 20px; font-weight: 700;">History</h2>
-      {% if seasons|length > 1 %}
-        <div class="season-select-row">
+      <div class="history-head">
+        <h2>History</h2>
+        {% if seasons|length > 1 %}
           <select id="season-select" class="season-select" aria-label="Season"
                   onchange="window.location.search = 'season=' + this.value;">
             {% for s in seasons %}
               <option value="{{ s }}" {% if s == season %}selected{% endif %}>{{ s }}</option>
             {% endfor %}
           </select>
+        {% endif %}
+      </div>
+      {% set finals = results | selectattr('is_finals') | list %}
+      {% set regular = results | rejectattr('is_finals') | list %}
+      <div class="round-nav" role="tablist" aria-label="Rounds">
+        {% if finals %}
+          <div class="round-nav__finals">
+            <span class="round-nav__label">Finals</span>
+            {% for r in finals %}{{ round_tab(r, r.round == results[0].round) }}{% endfor %}
+          </div>
+        {% endif %}
+        <div class="round-nav__grid">
+          {% for r in regular %}{{ round_tab(r, r.round == results[0].round) }}{% endfor %}
         </div>
-      {% endif %}
-      <div class="round-nav">
-        {% for r in results %}
-          {% set rec_acc = r.accuracy[predictor_names.index('recommendation')] %}
-          {% set pct = (rec_acc.correct / rec_acc.scored * 100) if rec_acc.scored else None %}
-          {% set tier = 'excellent' if pct is not none and pct >= 75
-                   else ('good'      if pct is not none and pct >= 50
-                   else ('warn'      if pct is not none and pct >= 25
-                   else ('bad'       if pct is not none else 'none'))) %}
-          <a class="round-pill" href="#round-{{ r.round }}">
-            <span class="round-pill__round">R{{ r.round }}</span>
-            <span class="round-pill__result round-pill__result--{{ tier }}">{{ rec_acc.correct }}/{{ rec_acc.scored }}</span>
-          </a>
-        {% endfor %}
       </div>
 
       {% for r in results %}
-        <section id="round-{{ r.round }}" style="margin-top: 24px;">
+        <section id="round-{{ r.round }}" class="round-panel" role="tabpanel" aria-labelledby="round-tab-{{ r.round }}"
+                 style="margin-top: 24px;"{% if not loop.first %} hidden{% endif %}>
           <h3 style="font-size: 16px; color: var(--ink-2); margin-bottom: 10px;">
-            Round {{ r.round }}
+            {{ r.round | round_name }}
             <span style="color:var(--ink-3); font-weight:500; font-size:13px;">
               · {{ display_names['recommendation'] }}: {{ r.accuracy[predictor_names.index('recommendation')].correct }}/{{ r.accuracy[predictor_names.index('recommendation')].scored }}
             </span>
@@ -282,6 +323,27 @@
           {% endfor %}
         </section>
       {% endfor %}
+      <script>
+        // Round pills act as tabs: show one round's results at a time.
+        (() => {
+          const tabs = document.querySelectorAll('[data-round-tab]');
+          const show = (round) => {
+            tabs.forEach(t => {
+              const on = t.dataset.roundTab === String(round);
+              t.classList.toggle('is-active', on);
+              t.setAttribute('aria-selected', String(on));
+              document.getElementById('round-' + t.dataset.roundTab).hidden = !on;
+            });
+          };
+          tabs.forEach(t => t.addEventListener('click', () => {
+            show(t.dataset.roundTab);
+            history.replaceState(null, '', '#round-' + t.dataset.roundTab);
+          }));
+          // Keep old #round-N links working.
+          const m = location.hash.match(/^#round-(\d+)$/);
+          if (m && document.getElementById('round-tab-' + m[1])) show(m[1]);
+        })();
+      </script>
     {% endif %}
 
   {% endif %}

@@ -61,7 +61,7 @@
         {% for m in matches %}
           <form class="match-trigger" method="post" action="{{ url_for('admin.run_match', match_id=m.id) }}">
             <div class="match-trigger__meta">
-              <span class="match-trigger__round">R{{ m.round }}</span>
+              <span class="match-trigger__round">{{ m.round | round_short }}</span>
               <span class="match-trigger__teams">{{ m.home_name }} vs {{ m.away_name }}</span>
               <span class="match-trigger__kickoff">{{ m.kickoff_utc }}</span>
             </div>
